@@ -7,7 +7,7 @@
 ~gemidee~ is a minimal static Gemini server in the style of ~tipidee~:
 ~s6-tlsserver~ does all networking and TLS; ~gemidee~ only serves
 files. The source file and necessary service configuration files are
-available at https://github.com/prabusw/gemidee
+available at https://github.com/prabusw/gemidee.
 
 ** Overview
 

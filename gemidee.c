@@ -34,6 +34,7 @@
 
 static char url[URL_MAX + 2];
 static const char *rip = "-";
+static int cut;                 /* body not fully sent */
 
 /* Write everything, giving up if the peer stalls for TIMEOUT_MS. */
 static int
@@ -161,6 +162,8 @@ decode_path(const char *raw, size_t len, char *rel, int *slash)
                 return 0;
             c = (unsigned char)(hi << 4 | lo);
             i += 2;
+            if (c == '/')               /* %2F: no such file; no aliasing */
+                return 0;
         }
         if (c < 0x20 || c == 0x7f || c == '\\')
             return 0;
@@ -271,7 +274,7 @@ serve(void)
         return hdr(41, "Server unavailable");
     }
 
-    if (strncmp(url, "gemini://", 9))
+    if (strncasecmp(url, "gemini://", 9))
         return strstr(url, "://") ? hdr(53, "Proxy request refused")
                                   : hdr(59, "Bad request");
     if (strchr(url, '#'))
@@ -350,8 +353,12 @@ serve(void)
         ssize_t r = read(fd, buf, sizeof buf);
         if (r < 0 && errno == EINTR)
             continue;
-        if (r <= 0 || write_all(buf, (size_t)r) < 0)
+        if (r == 0)
             break;
+        if (r < 0 || write_all(buf, (size_t)r) < 0) {
+            cut = 1;
+            break;
+        }
     }
     close(fd);
     return 20;
@@ -366,6 +373,7 @@ main(void)
 
     int code = serve();
     if (code)
-        fprintf(stderr, "%s %s %d\n", rip, *url ? url : "-", code);
+        fprintf(stderr, "%s %s %d%s\n", rip, *url ? url : "-", code,
+                cut ? " truncated" : "");
     return 0;
 }
