@@ -4,496 +4,98 @@
 #+title: gemidee
 #+date: [2026-12-15 Tue 00:36:48]
 #+filetags: :draft:
-~gemidee~ is a minimal static Gemini server in the style of ~tipidee~:
-~s6-tlsserver~ does all networking and TLS; ~gemidee~ only serves
-files. The source file and necessary service configuration files are
-available at https://github.com/prabusw/gemidee.
-
+~gemidee~ is a minimal static server for [[https://geminiprotocol.net/][Gemini protocol]] in the style
+of [[https://skarnet.org/software/tipidee/][tipidee]]. ~s6-tlsserver~ does all networking and TLS; ~gemidee~ only
+serves files.
+ 
 ** Overview
-
-~gemidee~ is a C handler for gemini protocol that runs once per
-connection. It reads one request line from stdin, writes one response
-to stdout, logs one line to stderr, and exits. Logging is done by
-~s6-log~; supervision by ~s6~, started at boot by ~OpenRC~ (same
-pattern as ~/etc/init.d/tipidee~).
  
-It replaces ~agate~ on this host. Same certificate, same document root.
+~gemidee~ is a small C handler (about 380 lines, libc only) that runs
+once per connection. It reads one request line from stdin, writes one
+response to stdout, logs one line to stderr, and exits. Logging is done
+by ~s6-log~; supervision by ~s6~, started at boot by ~OpenRC~ (same
+pattern as ~/etc/init.d/tipidee~). It replaces ~agate~ on this host,
+with the same certificate and document root.
  
-Source: =gemidee.c=, built with:
+Build:
 #+begin_src sh
 cc -std=c11 -Wall -Wextra -O2 -fstack-protector-strong -D_FORTIFY_SOURCE=2 \
-   gemidee.c -o /usr/local/bin/gemidee
+   gemidee.c -o gemidee
 #+end_src
  
 *** Behaviour
  
-Request = one absolute ~gemini://~ URL + CRLF, max 1024 bytes, 15 s deadline
-for the whole line. Writes also give up after 15 s without progress.
+A request is one absolute ~gemini://~ URL plus CRLF, at most 1024 bytes,
+read within 15 s. Writes give up after 15 s without progress.
  
-| Situation                                                                  | Status |
-|----------------------------------------------------------------------------+--------|
-| File found                                                                 |     20 |
-| Directory without trailing slash (query preserved)                         |     30 |
-| Directory => ~index.gmi~                                                   |     20 |
-| Missing, symlink, unreadable, no ~index.gmi~, ~/file/~                     |     51 |
-| Wrong authority, or non-~gemini://~ scheme                                 |     53 |
-| Malformed, userinfo, fragment, traversal, dotfile, encoded slash, too long |     59 |
-| Server problem (fd exhaustion, I/O error)                                  |     40 |
-| ~GEMINI_ROOT~ / ~GEMINI_AUTHORITY~ missing or root unopenable              |     41 |
+| Situation                                                                    | Status |
+|------------------------------------------------------------------------------+--------|
+| File found; directory with ~index.gmi~                                       |     20 |
+| Directory without trailing slash (query preserved)                           |     30 |
+| Server problem (fd exhaustion, I/O error)                                    |     40 |
+| ~GEMINI_ROOT~ / ~GEMINI_AUTHORITY~ missing, or root unopenable               |     41 |
+| Missing, symlink, unreadable, no ~index.gmi~, ~/file/~                       |     51 |
+| Wrong authority, or non-~gemini://~ scheme                                   |     53 |
+| Malformed, userinfo, fragment, traversal, dotfile, encoded slash, too long, non-ASCII bytes | 59 |
  
-Not implemented on purpose: input prompts (1x), CGI, proxying,
-directory listings, client certificates. Query strings on static files
-are ignored.  ~:1965~ is treated as equal to no port; the scheme and
-host comparisons are case-insensitive (=GEMINI://Host/= works). An
-encoded slash (=%2F=) is refused rather than treated as a
-separator. The request is not validated as UTF-8: a request with
-invalid bytes is accepted, and those bytes are echoed in a 30
-redirect's Location. Userinfo and fragments are rejected, as the spec
-requires.
+- The scheme and host are compared case-insensitively; ~:1965~ equals no port.
+- Request bytes must be printable ASCII. Non-ASCII characters in a path
+  must be percent-encoded (Amfora and Lagrange both do this); a raw
+  non-ASCII byte returns 59. So the log and redirects only ever contain
+  printable ASCII.
+- An encoded slash (~%2F~) is refused. Query strings on static files are ignored.
+- Not implemented on purpose: input prompts (1x), CGI, proxying,
+  directory listings, client certificates.
  
 *** Request log format
  
-One line on stderr per answered request: ~<remote-ip> <url>
-<status>~. If the body could not be sent in full (client stalled or
-went away), the line ends with ~truncated~: ~<ip> <url> 20
-truncated~. The status line had already gone out, so the status itself
-stays 20. Malformed requests log ~-~ as the URL (never raw attacker
-bytes). Connections that time out or close without a request are
-dropped silently by ~gemidee~ (but ~s6-tcpserver-access~ still logs
-the ~allow~ line).
+One line on stderr per answered request: ~<remote-ip> <url> <status>~.
+Malformed requests log ~-~ as the URL. If the body could not be sent in
+full, the line ends with ~truncated~ (the status stays 20, as the status
+line had already gone out). Connections that time out or send nothing
+are dropped silently.
  
 *** Architecture
  
 #+begin_example
 s6-svscan (/run/service)
 ├─ s6-supervise gemidee
-│    └─ run  (uid root)
+│    └─ run  (root)
 │         s6-envuidgid gemideed  ->  s6-tlsserver -U ...
-│           └─ s6-tcpserverd (listener, long-lived)
+│           └─ s6-tcpserverd (listener)
 │                per connection:  s6-tcpserver-access
 │                                 └─ s6-tlsd
-│                                      ├─ s6-tlsd-io  (uid TLS_UID = gemideetls, holds the key)
-│                                      └─ gemidee     (uid gemideed, decrypted stdin/stdout)
+│                                      ├─ s6-tlsd-io  (gemideetls, holds the key)
+│                                      └─ gemidee     (gemideed, decrypted stdin/stdout)
 └─ s6-supervise gemidee/log
      └─ log/run:  s6-setuidgid gemideelog  s6-log n10 s1000000 T /var/log/gemini
 #+end_example
  
-stderr of the service (~exec 2>&1~ in ~run~) goes into the anonymous pipe that
-~s6-supervise~ creates between ~gemidee~ and ~gemidee/log~. Both ~gemidee~'s
-own lines and the ~s6-tcpserver-access~ / ~s6-tlsd-io~ diagnostics end up in
-the same log.
+The service's stderr (~exec 2>&1~ in ~run~) feeds ~s6-log~, so ~gemidee~'s
+lines and the s6 diagnostics end up in one log.
  
-The privilege split is deliberate:
-- the process that touches the private key (~s6-tlsd-io~) runs as ~gemideetls~
-- the process that parses untrusted requests and reads files (~gemidee~) runs
-  as ~gemideed~ and cannot read the key
-- the logger runs as ~gemideelog~
+The privilege split is deliberate: the process that touches the private
+key runs as ~gemideetls~; the process that parses untrusted requests
+(~gemidee~) runs as ~gemideed~ and cannot read the key; the logger runs
+as ~gemideelog~.
  
 ** Users and permissions
  
-*** Accounts
+System users with no login shell. =TLS_UID= / =TLS_GID= in =conf.d= must
+match ~id gemideetls~ on the host.
  
-Created as system users with no login shell. Numeric ids differ per host;
-=TLS_UID= / =TLS_GID= in =conf.d= must match what ~id gemideetls~ prints.
+| Account    | uid | gid            | Purpose                       |
+|------------+-----+----------------+-------------------------------|
+| gemideed   | 107 | 108 gemideed   | runs ~gemidee~ (request handler) |
+| gemideelog | 112 | 108 gemideed   | runs ~s6-log~, owns the log dir  |
+| gemideetls | 113 | 112 gemideetls | runs ~s6-tlsd-io~, reads the key |
  
-| Account     | uid | gid          | Purpose                          |
-|-------------+-----+--------------+----------------------------------|
-| gemideed    | 107 | 108 gemideed | runs ~gemidee~ (request handler)   |
-| gemideelog  | 112 | 108 gemideed | runs ~s6-log~, owns the log dir    |
-| gemideetls  | 113 | 112 gemideetls | runs ~s6-tlsd-io~, reads TLS key |
- 
-#+begin_src sh
-addgroup -S gemideed
-addgroup -S gemideetls
-adduser -S -D -H -G gemideed    -s /sbin/nologin gemideed
-adduser -S -D -H -G gemideed    -s /sbin/nologin gemideelog
-adduser -S -D -H -G gemideetls  -s /sbin/nologin gemideetls
-id gemideetls     # copy uid/gid into TLS_UID / TLS_GID
-#+end_src
- 
-*** Files
- 
-| Path                         | Owner:group           | Mode | Why                                       |
-|------------------------------+-----------------------+------+-------------------------------------------|
-| =/etc/ssl/gemini/<host>.key=   | prabu:gemideetls      | 0640 | only ~gemideetls~ (via group) can read it   |
-| =/etc/ssl/gemini/<host>.pem=   | prabu:prabu           | 0644 | certificate chain, public                 |
-| =/var/www/webdav/gemini/=      | syncthing:agate       | 0644 files | world-readable; ~gemideed~ only needs read |
-| =/var/log/gemini/=             | gemideelog:gemideed   | 0750 | logger writes, ~gemideed~ group can read    |
-| =/var/log/gemini/current=      | gemideelog:gemideed   | 0640 | from ~umask 027~ in =log/run=                |
-| =/etc/conf.d/gemidee=          | root:root             | 0644 | settings, no secrets                      |
-| =/etc/s6/services/gemidee/{run,log/run}= | root:root   | 0755 | executable service scripts                |
- 
-Notes:
-- ~gemideed~ gets read access to content through the /other/ bits, so files
-  need =o+r= and directories =o+rx=. It has no write access to the capsule
-  (files are owned by ~syncthing~), which is what we want.
-- ~lock~ and ~state~ in the log directory are created by ~s6-log~ with mode
-  0644 (they predate the ~umask 027~ change). They are empty; harmless.
-- Leftover from agate, unused by gemidee: =/etc/ssl/gemini/cert.der=,
-  =key.der= (owned by ~agate~).
- 
-** Build and deploy
+The service files are in the repository under =rootfs/=, with the same
+paths as on the server. =rootfs/etc/conf.d/gemidee= is the reference
+copy; =TLS_UID= / =TLS_GID= are host-specific.
 
-Source is in git (=gemidee.c= tracked, the binary ignored). Built on the desktop
-(build command: see Overview), then pushed to the server:
-#+begin_src sh
-file gemidee; ssh prabu@oci uname -m    # arch and libc must match the server
-rsync -av gemidee prabu@oci:
-ssh -t prabu@oci 'doas install -m 755 gemidee /usr/local/bin/gemidee'
-#+end_src
+Complete installation and deployment guide for gemidee can be found
+here:
 
-No restart is needed: ~s6-tlsserver~ starts a new ~gemidee~ per connection, so
-the next request uses the new binary. If the architecture or libc differs,
-build on the server instead (or add =-static=).
-
-** Installation
-
-#+begin_src sh
-doas apk add s6 s6-networking        # s6-tlsserver, s6-log, s6-envuidgid, ...
-                                     # the s6 OpenRC service is already there for tipidee
-
-doas mkdir -p /etc/s6/services/gemidee/log /var/log/gemini
-doas cp run     /etc/s6/services/gemidee/run
-doas cp log-run /etc/s6/services/gemidee/log/run
-doas chmod 755  /etc/s6/services/gemidee/run /etc/s6/services/gemidee/log/run
-
-doas chown -R gemideelog:gemideed /var/log/gemini
-doas chmod 750 /var/log/gemini
-
-doas install -m 755 gemidee /usr/local/bin/gemidee   # after the build above
-doas chmod 755 /etc/init.d/gemidee
-#+end_src
-
-The same files live in the repository under =rootfs/=, with the same
-paths as on the server (=rootfs/etc/init.d/gemidee=,
-=rootfs/etc/s6/services/gemidee/run=, ...).
-=rootfs/etc/conf.d/gemidee= is the reference copy; =TLS_UID= /
-=TLS_GID= are host-specific.
-
-Also create /etc/conf.d/gemidee and /etc/init.d/gemidee (contents
-under Configuration)
-
-Then enable it (see =rc-update= below).
-
-** Configuration
-*** TLS certificate
-
-Self-signed, long-lived, with the hostname as CN and SAN (clients pin it, TOFU):
-#+begin_src sh
-  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
-    -days 3650 -subj "/CN=prabu.freeddns.org" \
-    -addext "subjectAltName=DNS:prabu.freeddns.org" \
-    -keyout prabu.freeddns.org.key -out prabu.freeddns.org.pem
-#+end_src 
-
-#+begin_src sh
-doas mv prabu.freeddns.org.key prabu.freeddns.org.pem /etc/ssl/gemini/
-doas chown root:gemideetls /etc/ssl/gemini/prabu.freeddns.org.key
-doas chmod 640 /etc/ssl/gemini/prabu.freeddns.org.key
-#+end_src
-
-Don't regenerate the certificate unless it is expiring or compromised: every
-client will show a TOFU mismatch warning when the fingerprint changes.
-
-*** =/etc/conf.d/gemidee=
-#+begin_src sh
-GEMIDEE_BIND=0.0.0.0
-GEMIDEE_PORT=1965
-GEMINI_AUTHORITY=prabu.freeddns.org
-GEMINI_ROOT=/var/www/webdav/gemini
-KEYFILE=/etc/ssl/gemini/prabu.freeddns.org.key
-CERTFILE=/etc/ssl/gemini/prabu.freeddns.org.pem
-GEMIDEE_CONCURRENCY=64
-GEMIDEE_HANDSHAKE_TIMEOUT=10000
- 
-TLS_UID=113
-TLS_GID=112
-#+end_src
- 
-*** =/etc/s6/services/gemidee/run=
-#+begin_src sh
-#!/bin/sh
-. /etc/conf.d/gemidee
- 
-: "${TLS_UID:?set TLS_UID in /etc/conf.d/gemidee}"
-: "${TLS_GID:?set TLS_GID in /etc/conf.d/gemidee}"
- 
-export KEYFILE CERTFILE GEMINI_ROOT GEMINI_AUTHORITY TLS_UID TLS_GID
- 
-cd "$GEMINI_ROOT" || exit 111
- 
-exec 2>&1
- 
-exec s6-envuidgid gemideed \
-  s6-tlsserver -U -S -H -l "$GEMINI_AUTHORITY" \
-  -K "$GEMIDEE_HANDSHAKE_TIMEOUT" \
-  -c "$GEMIDEE_CONCURRENCY" \
-  -- "$GEMIDEE_BIND" "$GEMIDEE_PORT" /usr/local/bin/gemidee
-#+end_src
- 
-What the options do:
-- ~s6-envuidgid gemideed~ exports ~UID~/~GID~; ~-U~ makes ~s6-tlsserver~ drop to
-  them for the handler
-- ~TLS_UID~ / ~TLS_GID~ are the (different) identity of ~s6-tlsd-io~
-- ~-S~ sends a TLS ~close_notify~ at the end of the connection
-- ~-K~ is the TLS handshake timeout in ms (default is infinite)
-- ~-c~ caps concurrent connections
-- ~-H~ skips reverse DNS of clients; ~-l~ sets the local name instead of looking
-  it up
-- ~KEYFILE~ / ~CERTFILE~ are removed from the handler's environment by
-  ~s6-tlsd~; ~GEMINI_ROOT~ / ~GEMINI_AUTHORITY~ pass through
-- ~cd "$GEMINI_ROOT"~ is only a sanity check (the service fails fast if the
-  root is missing); ~gemidee~ opens ~GEMINI_ROOT~ by absolute path
- 
-*** =/etc/s6/services/gemidee/log/run=
-#+begin_src sh
-#!/bin/sh
-umask 027
-exec s6-setuidgid gemideelog s6-log n10 s1000000 T /var/log/gemini
-#+end_src
- 
-~n10~ keeps 10 archives, ~s1000000~ rotates at ~1 MB, ~T~ prefixes a
-timestamp.
- 
-*** =/etc/init.d/gemidee=
-#+begin_src sh
-#!/sbin/openrc-run
- 
-description="Gemidee - A Gemini protocol server"
-GEMIDEE_SRC="/etc/s6/services/gemidee"
-GEMIDEE_SVC="/run/service/gemidee"
- 
-depend() {
-need s6
-after net localmount
-}
- 
-start() {
-ebegin "Starting Gemidee"
-s6-svlink -t10000 /run/service "$GEMIDEE_SRC"
-eend $?
-}
- 
-stop() {
-ebegin "Stopping Gemidee"
-s6-svunlink /run/service gemidee
-eend $?
-}
- 
-restart() {
-ebegin "Restarting Gemidee"
-s6-svc -ruwr -R -T 10000 "$GEMIDEE_SVC"
-eend $?
-}
- 
-status() {
-s6-svstat "$GEMIDEE_SVC"
-}
-#+end_src
- 
-~s6-svlink~ / ~s6-svunlink~ (rather than ~s6-svc -u/-d~ on a static symlink)
-start and stop the service /and/ its ~log~ supervisor together. ~need s6~
-assumes an OpenRC ~s6~ service that runs ~s6-svscan~ on =/run/service=.
- 
-#+begin_src sh
-rc-update add gemidee default
-rc-update del agate default      # if agate is still enabled
-#+end_src
- 
-** Operations
- 
-#+begin_src sh
-doas rc-service gemidee start|stop|restart|status
-doas s6-svstat /run/service/gemidee /run/service/gemidee/log
-doas tail -f /var/log/gemini/current
-#+end_src
-
-Quick controls (affect only the service, not =gemidee/log=; use =rc-service= for both):
-#+begin_src sh
-doas s6-svc -t /run/service/gemidee    # restart
-doas s6-svc -d /run/service/gemidee    # stop
-doas s6-svc -u /run/service/gemidee    # start
-#+end_src
- 
-** Verification
-*** Handler alone (no TLS)
-#+begin_src sh
-printf 'gemini://prabu.freeddns.org/\r\n' \
-  | GEMINI_ROOT=/var/www/webdav/gemini GEMINI_AUTHORITY=prabu.freeddns.org \
-    TCPREMOTEIP=1.2.3.4 /usr/local/bin/gemidee | head -n 3
-#+end_src
-*** Test matrix (handler only, no TLS)
-#+begin_src sh
-mkdir -p /tmp/g/sub /tmp/g/.hidden
-echo '# home' > /tmp/g/index.gmi; echo '# sub' > /tmp/g/sub/index.gmi
-echo hi > /tmp/g/a.txt; echo s > /tmp/g/.hidden/x
-ln -s /etc/passwd /tmp/g/link
-export GEMINI_ROOT=/tmp/g GEMINI_AUTHORITY=localhost TCPREMOTEIP=1.2.3.4
-req() { printf '%s\r\n' "$1" | /usr/local/bin/gemidee 2>/tmp/log | head -n1 | tr -d '\r'; tail -n1 /tmp/log; }
-req gemini://localhost/
-#+end_src
-
-| Request                                                                             |                            Expected |
-|-------------------------------------------------------------------------------------+-------------------------------------|
-| =gemini://localhost/=                                                               |     20 ~text/gemini; charset=utf-8~ |
-| =GEMINI://localhost/=                                                               |     20 ~text/gemini; charset=utf-8~ |
-| =gemini://localhost/sub?q=1=                                                        | 30 -> =gemini://localhost/sub/?q=1= |
-| =/nope=, =/link= (symlink), =/a.txt/=                                               |                                  51 |
-| =/../etc/passwd=, =/%2e%2e/x=, =/sub/..%2f..%2fx=, =/sub%2Findex.gmi=, =/.hidden/x= |                                  59 |
-| =gemini://evil.example/=, =https://localhost/=                                      |                                  53 |
-| =gemini://u@localhost/=, URL with =#frag=, bare LF, URL > 1024                      |                                  59 |
-
-Rows that need raw input (=req= always appends CRLF):
-#+begin_src sh
-G=/usr/local/bin/gemidee
-printf 'gemini://localhost/\n' | $G 2>/dev/null | head -n1            # bare LF -> 59
-L=$(head -c 1100 /dev/zero | tr '\0' a)
-printf 'gemini://localhost/%s\r\n' "$L" | $G 2>/dev/null | head -n1   # too long -> 59
-#+end_src
-Paths in the table are relative to =gemini://localhost=; the log line for
-malformed requests shows =-= as the URL.
-
-Cleanup:
-#+begin_src sh
-  unset GEMINI_ROOT GEMINI_AUTHORITY TCPREMOTEIP
-  rm -rf /tmp/g /tmp/log /tmp/stall.log
-#+end_src
-
-*** Stall and idle tests
-
-Write stall (client stops reading a big file): the handler must exit
-after ~15 s and log =truncated=.
-#+begin_src sh
-  head -c 1000000 /dev/zero > /tmp/g/big.bin
-  (printf 'gemini://localhost/big.bin\r\n' | /usr/local/bin/gemidee 2>/tmp/stall.log | sleep 30) &
-  sleep 20; pgrep -x gemidee || echo exited
-  cat /tmp/stall.log      # <ip> gemini://localhost/big.bin 20 truncated
-#+end_src
-
-Idle client (connects, sends nothing): dropped at ~15 s.
-#+begin_src sh
-  time (sleep 20 | openssl s_client -quiet -connect prabu.freeddns.org:1965)
-#+end_src 
-
-Connection cap (=-c 64=): open 70 idle clients; the extra ones should wait for a free
-slot rather than be served, and the idle ones are dropped at ~15 s.
-#+begin_src sh
-  for i in $(seq 70); do (sleep 20 | openssl s_client -quiet \
-    -connect prabu.freeddns.org:1965 >/dev/null 2>&1 &); done
-  doas ps -ef | grep -c '[s]6-tlsd'
-#+end_src
-*** Service, process tree
-#+begin_src sh
-doas rc-service gemidee status
-doas s6-svstat /run/service/gemidee /run/service/gemidee/log
-doas ps -ef | grep -E 's6-supervise.gemidee|s6-log./var/log/gemini|s6-tcpserverd.*gemidee' | grep -v grep
-#+end_src
- 
-*** End to end, then check the log
-#+begin_src sh
-printf 'gemini://prabu.freeddns.org/\r\n' \
-  | openssl s_client -quiet -ign_eof -connect prabu.freeddns.org:1965 >/dev/null
-doas tail -n 5 /var/log/gemini/current
-#+end_src
- 
-Expect an ~s6-tcpserver-access: ... allow~ line followed by
-~<ip> gemini://prabu.freeddns.org/ 20~.
-
-*** Client checks
-- ~openssl s_client~ command above should end without a TLS error (that is the
-  ~-S~ / ~close_notify~ check).
-- =amfora gemini://prabu.freeddns.org/= should load the page, accept the
-  certificate silently (same cert as agate, so the TOFU entry still matches),
-  and follow a link into a subdirectory (exercises the 30 redirect).
-- =clagrange GEMINI://prabu.freeddns.org/= (uppercase scheme) should
-  also load.
- 
-** Troubleshooting history
- 
-Getting request lines into =/var/log/gemini/current= took four separate
-problems. Kept here as a checklist.
- 
-*** 1. Service and logger on different pipes
-The pipe from a service's stderr to its ~log/run~ stdin is created when
-~s6-supervise~ starts for a service directory that /already contains/ ~log/~.
-~log/~ was added after ~gemidee~ was already supervised, so ~s6-tcpserverd~
-(~fd/2 -> pipe:[364747]~) and ~s6-log~ (~fd/0 -> pipe:[381260]~) were on
-different pipes and no log lines arrived.
- 
-Diagnose:
-#+begin_src sh
-doas ps -ef | grep -E 's6-tcpserverd|s6-log.*gemini' | grep -v grep
-doas ls -l /proc/<TCP_PID>/fd/ /proc/<LOG_PID>/fd/
-# service fd/2 and logger fd/0 must show the SAME pipe:[N]
-#+end_src
- 
-Fix: stop both supervisors and start again so the pipe is recreated (see 4).
-Rule: after adding or changing ~log/~ on a supervised service, restart both
-supervisors, never just the service.
- 
-*** 2. Deleted ~current~ file
-~s6-log~ was running but =/var/log/gemini/current= had been deleted
-(~fd/4 -> /var/log/gemini/current (deleted)~), so it wrote to an unlinked
-inode. Restarting the logger makes it create a fresh file:
-#+begin_src sh
-doas s6-svc -d /run/service/gemidee/log
-doas s6-svc -u /run/service/gemidee/log
-doas s6-svstat /run/service/gemidee/log
-#+end_src
- 
-*** 3. Log ownership before dropping privileges
-Running ~s6-log~ as root would create root-owned files. Set ownership first,
-then use ~s6-setuidgid~ in =log/run=:
-#+begin_src sh
-doas chown -R gemideelog:gemideed /var/log/gemini
-doas chmod 750 /var/log/gemini
-#+end_src
- 
-*** 4. OpenRC lifecycle: ~s6-svc~ vs ~s6-svlink~ / ~s6-svunlink~
-~s6-svc -u/-d~ on a static =/run/service/gemidee= symlink toggled only the main
-service and left ~gemidee/log~ unmanaged. Switching the init script to
-~s6-svlink~ / ~s6-svunlink~ (as =/etc/init.d/tipidee= does) manages both.
-Cleanup that was needed once, to get rid of the old supervisors:
-#+begin_src sh
-doas rm -f /run/service/gemidee
-doas s6-svc -x /etc/s6/services/gemidee/log
-doas s6-svc -x /etc/s6/services/gemidee
-doas rc-service gemidee start
-#+end_src
- 
-** Reading the log
- 
-Typical lines from the live server:
- 
-#+begin_example
-s6-tcpserver-access: pid 30036: info: allow pid 30036 ip 49.37.219.121
-49.37.219.121 gemini://prabu.freeddns.org/notes.gmi 20
-s6-tlsd-io: fatal: unable to read from remote: Connection reset by peer
-5.252.83.14 - 59
-5.252.83.14 gemini://140.245.241.34/ 53
-#+end_example
- 
-- ~s6-tcpserver-access ... allow~: one per connection, written by s6, not
-  by ~gemidee~.
-- ~<ip> <url> 20~: normal request.
-- ~s6-tlsd-io: fatal: unable to read from remote~: a client dropped the
-  connection during or right after the handshake. Internet scanners do this
-  constantly; harmless.
-- ~<ip> - 59~: the client completed TLS but sent something that is not
-  a valid request line (scanner or non-Gemini client).
-- ~gemini://<ip-address>/ 53~: someone requesting by IP instead of the
-  hostname. Refused by the authority check, as intended.
-- ~<ip> <url> 20 truncated~: the client stopped reading or
-  disconnected mid-download.  Common for large files on bad
-  connections; harmless.
- 
-** Open items
-- Move the key to =root:gemideetls= (currently owned by ~prabu~; mode and group
-  are already right).
-- Remove the unused agate files (=cert.der=, =key.der=, =/etc/conf.d/agate=)
-  once agate is retired.
-- Optional: quieter log. Every connection writes an ~allow~ line; try
-  -v0 in the s6-tlsserver line and check whether the allow lines
-  disappear. It may also hide denial messages, so keep that tradeoff
-  in mind.
-
+- https://prabu.freeddns.org/20261215003648-gemidee.html
+- gemini://prabu.freeddns.org/20261215003648-gemidee.gmi
