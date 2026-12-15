@@ -1,0 +1,32 @@
+#!/sbin/openrc-run
+
+description="Gemidee - A Gemini protocol server"
+GEMIDEE_SRC="/etc/s6/services/gemidee"
+GEMIDEE_SVC="/run/service/gemidee"
+
+depend() {
+    need s6
+    after net localmount
+}
+
+start() {
+    ebegin "Starting Gemidee"
+    s6-svlink -t10000 /run/service "$GEMIDEE_SRC"
+    eend $?
+}
+
+stop() {
+    ebegin "Stopping Gemidee"
+    s6-svunlink /run/service gemidee
+    eend $?
+}
+
+restart() {
+    ebegin "Restarting Gemidee"
+    s6-svc -ruwr -R -T 10000 "$GEMIDEE_SVC"
+    eend $?
+}
+
+status() {
+    s6-svstat "$GEMIDEE_SVC"
+}

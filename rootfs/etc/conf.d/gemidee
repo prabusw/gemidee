@@ -1,0 +1,11 @@
+GEMIDEE_BIND=0.0.0.0
+GEMIDEE_PORT=1965
+GEMINI_AUTHORITY=prabu.freeddns.org
+GEMINI_ROOT=/var/www/webdav/gemini
+KEYFILE=/etc/ssl/gemini/prabu.freeddns.org.key
+CERTFILE=/etc/ssl/gemini/prabu.freeddns.org.pem
+GEMIDEE_CONCURRENCY=64
+GEMIDEE_HANDSHAKE_TIMEOUT=10000
+
+TLS_UID=113
+TLS_GID=112

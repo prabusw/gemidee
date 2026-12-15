@@ -1,0 +1,17 @@
+#!/bin/sh
+. /etc/conf.d/gemidee
+
+: "${TLS_UID:?set TLS_UID in /etc/conf.d/gemidee}"
+: "${TLS_GID:?set TLS_GID in /etc/conf.d/gemidee}"
+
+export KEYFILE CERTFILE GEMINI_ROOT GEMINI_AUTHORITY TLS_UID TLS_GID
+
+cd "$GEMINI_ROOT" || exit 111
+
+exec 2>&1
+
+exec s6-envuidgid gemideed \
+  s6-tlsserver -U -S -H -l "$GEMINI_AUTHORITY" \
+  -K "$GEMIDEE_HANDSHAKE_TIMEOUT" \
+  -c "$GEMIDEE_CONCURRENCY" \
+  -- "$GEMIDEE_BIND" "$GEMIDEE_PORT" /usr/local/bin/gemidee
