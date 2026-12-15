@@ -11,11 +11,11 @@ available at https://github.com/prabusw/gemidee.
 
 ** Overview
 
-~gemidee~ is a =~370=-line C handler that runs once per connection. It
-reads one request line from stdin, writes one response to stdout, logs
-one line to stderr, and exits. Logging is done by ~s6-log~;
-supervision by ~s6~, started at boot by ~OpenRC~ (same pattern as
-~/etc/init.d/tipidee~).
+~gemidee~ is a C handler for gemini protocol that runs once per
+connection. It reads one request line from stdin, writes one response
+to stdout, logs one line to stderr, and exits. Logging is done by
+~s6-log~; supervision by ~s6~, started at boot by ~OpenRC~ (same
+pattern as ~/etc/init.d/tipidee~).
  
 It replaces ~agate~ on this host. Same certificate, same document root.
  
@@ -30,27 +30,37 @@ cc -std=c11 -Wall -Wextra -O2 -fstack-protector-strong -D_FORTIFY_SOURCE=2 \
 Request = one absolute ~gemini://~ URL + CRLF, max 1024 bytes, 15 s deadline
 for the whole line. Writes also give up after 15 s without progress.
  
-| Situation                                                     | Status |
-|---------------------------------------------------------------+--------|
-| File found                                                    |     20 |
-| Directory without trailing slash (query preserved)            |     30 |
-| Directory => ~index.gmi~                                      |     20 |
-| Missing, symlink, unreadable, no ~index.gmi~, ~/file/~          |     51 |
-| Wrong authority, or non-~gemini://~ scheme                      |     53 |
-| Malformed, userinfo, fragment, traversal, dotfile, too long   |     59 |
-| Server problem (fd exhaustion, I/O error)                     |     40 |
-| ~GEMINI_ROOT~ / ~GEMINI_AUTHORITY~ missing or root unopenable   |     41 |
+| Situation                                                                  | Status |
+|----------------------------------------------------------------------------+--------|
+| File found                                                                 |     20 |
+| Directory without trailing slash (query preserved)                         |     30 |
+| Directory => ~index.gmi~                                                   |     20 |
+| Missing, symlink, unreadable, no ~index.gmi~, ~/file/~                     |     51 |
+| Wrong authority, or non-~gemini://~ scheme                                 |     53 |
+| Malformed, userinfo, fragment, traversal, dotfile, encoded slash, too long |     59 |
+| Server problem (fd exhaustion, I/O error)                                  |     40 |
+| ~GEMINI_ROOT~ / ~GEMINI_AUTHORITY~ missing or root unopenable              |     41 |
  
-Not implemented on purpose: input prompts (1x), CGI, proxying, directory
-listings, client certificates. Query strings on static files are ignored.
-~:1965~ is treated as equal to no port; host comparison is case-insensitive.
+Not implemented on purpose: input prompts (1x), CGI, proxying,
+directory listings, client certificates. Query strings on static files
+are ignored.  ~:1965~ is treated as equal to no port; the scheme and
+host comparisons are case-insensitive (=GEMINI://Host/= works). An
+encoded slash (=%2F=) is refused rather than treated as a
+separator. The request is not validated as UTF-8: a request with
+invalid bytes is accepted, and those bytes are echoed in a 30
+redirect's Location. Userinfo and fragments are rejected, as the spec
+requires.
  
 *** Request log format
  
-One line on stderr per answered request: ~<remote-ip> <url> <status>~.
-Malformed requests log ~-~ as the URL (never raw attacker bytes). Connections
-that time out or close without a request are dropped silently by ~gemidee~
-(but ~s6-tcpserver-access~ still logs the ~allow~ line).
+One line on stderr per answered request: ~<remote-ip> <url>
+<status>~. If the body could not be sent in full (client stalled or
+went away), the line ends with ~truncated~: ~<ip> <url> 20
+truncated~. The status line had already gone out, so the status itself
+stays 20. Malformed requests log ~-~ as the URL (never raw attacker
+bytes). Connections that time out or close without a request are
+dropped silently by ~gemidee~ (but ~s6-tcpserver-access~ still logs
+the ~allow~ line).
  
 *** Architecture
  
@@ -135,6 +145,7 @@ ssh -t prabu@oci 'doas install -m 755 gemidee /usr/local/bin/gemidee'
 No restart is needed: ~s6-tlsserver~ starts a new ~gemidee~ per connection, so
 the next request uses the new binary. If the architecture or libc differs,
 build on the server instead (or add =-static=).
+
 ** Installation
 
 #+begin_src sh
@@ -153,10 +164,17 @@ doas install -m 755 gemidee /usr/local/bin/gemidee   # after the build above
 doas chmod 755 /etc/init.d/gemidee
 #+end_src
 
+The same files live in the repository under =rootfs/=, with the same
+paths as on the server (=rootfs/etc/init.d/gemidee=,
+=rootfs/etc/s6/services/gemidee/run=, ...).
+=rootfs/etc/conf.d/gemidee= is the reference copy; =TLS_UID= /
+=TLS_GID= are host-specific.
+
 Also create /etc/conf.d/gemidee and /etc/init.d/gemidee (contents
 under Configuration)
 
 Then enable it (see =rc-update= below).
+
 ** Configuration
 *** TLS certificate
 
@@ -315,15 +333,15 @@ req() { printf '%s\r\n' "$1" | /usr/local/bin/gemidee 2>/tmp/log | head -n1 | tr
 req gemini://localhost/
 #+end_src
 
-| Request                                                     | Expected                       |
-|-------------------------------------------------------------+--------------------------------|
-| =gemini://localhost/=                                         | 20 ~text/gemini; charset=utf-8~  |
-| =gemini://LOCALHOST:1965/=                                    | 20 (port, case normalized)     |
-| =gemini://localhost/sub?q=1=                                  | 30 -> =gemini://localhost/sub/?q=1= |
-| =/nope=, =/link= (symlink), =/a.txt/=                             | 51                             |
-| =/../etc/passwd=, =/%2e%2e/x=, =/sub/..%2f..%2fx=, =/.hidden/x=   | 59                             |
-| =gemini://evil.example/=, =https://localhost/=                  | 53                             |
-| =gemini://u@localhost/=, URL with =#frag=, bare LF, URL > 1024  | 59                             |
+| Request                                                                             |                            Expected |
+|-------------------------------------------------------------------------------------+-------------------------------------|
+| =gemini://localhost/=                                                               |     20 ~text/gemini; charset=utf-8~ |
+| =GEMINI://localhost/=                                                               |     20 ~text/gemini; charset=utf-8~ |
+| =gemini://localhost/sub?q=1=                                                        | 30 -> =gemini://localhost/sub/?q=1= |
+| =/nope=, =/link= (symlink), =/a.txt/=                                               |                                  51 |
+| =/../etc/passwd=, =/%2e%2e/x=, =/sub/..%2f..%2fx=, =/sub%2Findex.gmi=, =/.hidden/x= |                                  59 |
+| =gemini://evil.example/=, =https://localhost/=                                      |                                  53 |
+| =gemini://u@localhost/=, URL with =#frag=, bare LF, URL > 1024                      |                                  59 |
 
 Rows that need raw input (=req= always appends CRLF):
 #+begin_src sh
@@ -337,31 +355,33 @@ malformed requests shows =-= as the URL.
 
 Cleanup:
 #+begin_src sh
-unset GEMINI_ROOT GEMINI_AUTHORITY TCPREMOTEIP
-rm -rf /tmp/g /tmp/log
+  unset GEMINI_ROOT GEMINI_AUTHORITY TCPREMOTEIP
+  rm -rf /tmp/g /tmp/log /tmp/stall.log
 #+end_src
 
 *** Stall and idle tests
-Write stall (client stops reading a big file): the handler must exit after ~15 s.
+
+Write stall (client stops reading a big file): the handler must exit
+after ~15 s and log =truncated=.
 #+begin_src sh
-head -c 1000000 /dev/zero > /tmp/g/big.bin
-(printf 'gemini://localhost/big.bin\r\n' | /usr/local/bin/gemidee 2>/dev/null | sleep 30) &
-sleep 20; pgrep -x gemidee || echo exited
+  head -c 1000000 /dev/zero > /tmp/g/big.bin
+  (printf 'gemini://localhost/big.bin\r\n' | /usr/local/bin/gemidee 2>/tmp/stall.log | sleep 30) &
+  sleep 20; pgrep -x gemidee || echo exited
+  cat /tmp/stall.log      # <ip> gemini://localhost/big.bin 20 truncated
 #+end_src
 
 Idle client (connects, sends nothing): dropped at ~15 s.
 #+begin_src sh
-time (sleep 20 | openssl s_client -quiet -connect prabu.freeddns.org:1965)
+  time (sleep 20 | openssl s_client -quiet -connect prabu.freeddns.org:1965)
 #+end_src 
 
 Connection cap (=-c 64=): open 70 idle clients; the extra ones should wait for a free
 slot rather than be served, and the idle ones are dropped at ~15 s.
 #+begin_src sh
-for i in $(seq 70); do (sleep 20 | openssl s_client -quiet \
-  -connect prabu.freeddns.org:1965 >/dev/null 2>&1 &); done
-doas ps -ef | grep -c '[s]6-tlsd'
+  for i in $(seq 70); do (sleep 20 | openssl s_client -quiet \
+    -connect prabu.freeddns.org:1965 >/dev/null 2>&1 &); done
+  doas ps -ef | grep -c '[s]6-tlsd'
 #+end_src
-
 *** Service, process tree
 #+begin_src sh
 doas rc-service gemidee status
@@ -385,6 +405,8 @@ Expect an ~s6-tcpserver-access: ... allow~ line followed by
 - =amfora gemini://prabu.freeddns.org/= should load the page, accept the
   certificate silently (same cert as agate, so the TOFU entry still matches),
   and follow a link into a subdirectory (exercises the 30 redirect).
+- =clagrange GEMINI://prabu.freeddns.org/= (uppercase scheme) should
+  also load.
  
 ** Troubleshooting history
  
@@ -457,17 +479,20 @@ s6-tlsd-io: fatal: unable to read from remote: Connection reset by peer
 - ~s6-tlsd-io: fatal: unable to read from remote~: a client dropped the
   connection during or right after the handshake. Internet scanners do this
   constantly; harmless.
-- ~<ip> - 59~: the client completed TLS but sent something that is not a valid
-  request line (scanner or non-Gemini client).
+- ~<ip> - 59~: the client completed TLS but sent something that is not
+  a valid request line (scanner or non-Gemini client).
 - ~gemini://<ip-address>/ 53~: someone requesting by IP instead of the
   hostname. Refused by the authority check, as intended.
+- ~<ip> <url> 20 truncated~: the client stopped reading or
+  disconnected mid-download.  Common for large files on bad
+  connections; harmless.
  
 ** Open items
 - Move the key to =root:gemideetls= (currently owned by ~prabu~; mode and group
   are already right).
 - Remove the unused agate files (=cert.der=, =key.der=, =/etc/conf.d/agate=)
   once agate is retired.
-- Optional: quieter log. Every connection writes an ~allow~ line;try
+- Optional: quieter log. Every connection writes an ~allow~ line; try
   -v0 in the s6-tlsserver line and check whether the allow lines
   disappear. It may also hide denial messages, so keep that tradeoff
   in mind.

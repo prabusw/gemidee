@@ -112,7 +112,7 @@ read_request(void)
 
     for (size_t i = 0; i < n; i++) {
         unsigned char c = (unsigned char)url[i];
-        if (c <= 0x20 || c == 0x7f)
+        if (c <= 0x20 || c >= 0x7f)    /* printable ASCII only */
             goto bad;
     }
     return 0;
