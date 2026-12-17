@@ -1,3 +1,6 @@
-#!/bin/sh
+#!/usr/bin/execlineb -S1
+
 umask 027
-exec s6-setuidgid gemideelog s6-log n10 s1000000 T /var/log/gemini
+s6-setuidgid gemideelog
+exec -c
+s6-log -d3 n10 s1000000 t /var/log/gemini
