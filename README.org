@@ -1,23 +1,32 @@
 :PROPERTIES:
-:ID:       e22b0f70-b835-4383-998c-bcc5f640e1ca
 :END:
-#+title: gemidee
+#+title: Gemidee Readme
 #+date: [2026-12-15 Tue 00:36:48]
 #+filetags: :draft:
-~gemidee~ is a minimal static server for [[https://geminiprotocol.net/][Gemini protocol]] in the style
-of [[https://skarnet.org/software/tipidee/][tipidee]]. ~s6-tlsserver~ does all networking and TLS; ~gemidee~ only
+
+=gemidee= is a minimal static server for [[https://geminiprotocol.net/][Gemini protocol]] in the style
+of [[https://skarnet.org/software/tipidee/][tipidee]]. =s6-tlsserver= does all networking and TLS; =gemidee= only
 serves files.
  
 ** Overview
  
-~gemidee~ is a small C handler (about 380 lines, libc only) that runs
+=gemidee= is a small C handler (about 380 lines, libc only) that runs
 once per connection. It reads one request line from stdin, writes one
-response to stdout, logs one line to stderr, and exits. Logging is done
-by ~s6-log~; supervision by ~s6~, started at boot by ~OpenRC~ (same
-pattern as ~/etc/init.d/tipidee~). It replaces ~agate~ on this host,
-with the same certificate and document root.
- 
-Build:
+response to stdout, logs one line to stderr, and exits. Logging is
+done by =s6-log=; supervision by =s6=, started at boot by =OpenRC=. It
+is written as a replacement for [[https://github.com/mbrubeck/agate][agate]] with the same certificate and
+document root.
+
+Requirements: a C11 compiler to build, and =s6= and =s6-networking= at
+runtime (gemidee itself is not packaged). OpenRC is only used here to
+start =s6-svscan= and link the service; any s6 setup works.
+
+The complete installation and deployment guide is here:
+- https://prabu.freeddns.org/20261215003648-gemidee.html
+- gemini://prabu.freeddns.org/20261215003648-gemidee.gmi
+
+*** Build
+
 #+begin_src sh
 cc -std=c11 -Wall -Wextra -O2 -fstack-protector-strong -D_FORTIFY_SOURCE=2 \
    gemidee.c -o gemidee
@@ -25,77 +34,79 @@ cc -std=c11 -Wall -Wextra -O2 -fstack-protector-strong -D_FORTIFY_SOURCE=2 \
  
 *** Behaviour
  
-A request is one absolute ~gemini://~ URL plus CRLF, at most 1024 bytes,
+A request is one absolute =gemini://= URL plus CRLF, at most 1024 bytes,
 read within 15 s. Writes give up after 15 s without progress.
  
 | Situation                                                                    | Status |
 |------------------------------------------------------------------------------+--------|
-| File found; directory with ~index.gmi~                                       |     20 |
+| File found; directory with =index.gmi=                                       |     20 |
 | Directory without trailing slash (query preserved)                           |     30 |
 | Server problem (fd exhaustion, I/O error)                                    |     40 |
-| ~GEMINI_ROOT~ / ~GEMINI_AUTHORITY~ missing, or root unopenable               |     41 |
-| Missing, symlink, unreadable, no ~index.gmi~, ~/file/~                       |     51 |
-| Wrong authority, or non-~gemini://~ scheme                                   |     53 |
+| =GEMINI_ROOT= / =GEMINI_AUTHORITY= missing, or root unopenable               |     41 |
+| Missing, symlink, unreadable, no =index.gmi=, =/file/=                       |     51 |
+| Wrong authority, or non-=gemini://= scheme                                   |     53 |
 | Malformed, userinfo, fragment, traversal, dotfile, encoded slash, too long, non-ASCII bytes | 59 |
  
-- The scheme and host are compared case-insensitively; ~:1965~ equals no port.
+- The scheme and host are compared case-insensitively; =:1965= equals no port.
 - Request bytes must be printable ASCII. Non-ASCII characters in a path
   must be percent-encoded (Amfora and Lagrange both do this); a raw
   non-ASCII byte returns 59. So the log and redirects only ever contain
   printable ASCII.
-- An encoded slash (~%2F~) is refused. Query strings on static files are ignored.
+- An encoded slash (=%2F=) is refused. Query strings on static files are ignored.
 - Not implemented on purpose: input prompts (1x), CGI, proxying,
   directory listings, client certificates.
  
 *** Request log format
  
-One line on stderr per answered request: ~<remote-ip> <url> <status>~.
-Malformed requests log ~-~ as the URL. If the body could not be sent in
-full, the line ends with ~truncated~ (the status stays 20, as the status
+One line on stderr per answered request: =<remote-ip> <url> <status>=.
+Malformed requests log =-= as the URL. If the body could not be sent in
+full, the line ends with =truncated= (the status stays 20, as the status
 line had already gone out). Connections that time out or send nothing
 are dropped silently.
  
-*** Architecture
+** Architecture
  
 #+begin_example
 s6-svscan (/run/service)
 ├─ s6-supervise gemidee
 │    └─ run  (root)
-│         s6-envuidgid gemideed  ->  s6-tlsserver -U ...
+│         s6-envuidgid gemideed  ->  s6-tlsserver -1 -U ...
 │           └─ s6-tcpserverd (listener)
 │                per connection:  s6-tcpserver-access
 │                                 └─ s6-tlsd
 │                                      ├─ s6-tlsd-io  (gemideetls, holds the key)
 │                                      └─ gemidee     (gemideed, decrypted stdin/stdout)
 └─ s6-supervise gemidee/log
-     └─ log/run:  s6-setuidgid gemideelog  s6-log n10 s1000000 T /var/log/gemini
+     └─ log/run:  s6-setuidgid gemideelog  s6-log -d3 n10 s1000000 t /var/log/gemini
 #+end_example
  
-The service's stderr (~exec 2>&1~ in ~run~) feeds ~s6-log~, so ~gemidee~'s
-lines and the s6 diagnostics end up in one log.
+The service's stderr is the pipe to =s6-log=, so =gemidee='s lines and
+the s6 diagnostics end up in one log. Timestamps are TAI64N; read them
+with =s6-tai64nlocal=.
  
 The privilege split is deliberate: the process that touches the private
-key runs as ~gemideetls~; the process that parses untrusted requests
-(~gemidee~) runs as ~gemideed~ and cannot read the key; the logger runs
-as ~gemideelog~.
+key runs as =gemideetls=; the process that parses untrusted requests
+(=gemidee=) runs as =gemideed= and cannot read the key; the logger runs
+as =gemideelog=.
  
 ** Users and permissions
  
-System users with no login shell. =TLS_UID= / =TLS_GID= in =conf.d= must
-match ~id gemideetls~ on the host.
+System users with no login shell. =TLS_UID= / =TLS_GID= in =conf.d= 
  
 | Account    | uid | gid            | Purpose                       |
 |------------+-----+----------------+-------------------------------|
-| gemideed   | 107 | 108 gemideed   | runs ~gemidee~ (request handler) |
-| gemideelog | 112 | 108 gemideed   | runs ~s6-log~, owns the log dir  |
-| gemideetls | 113 | 112 gemideetls | runs ~s6-tlsd-io~, reads the key |
+| gemideed   | 107 | 108 gemideed   | runs =gemidee= (request handler) |
+| gemideelog | 112 | 108 gemideed   | runs =s6-log=, owns the log dir  |
+| gemideetls | 113 | 112 gemideetls | runs =s6-tlsd-io=, reads the key |
+
+The numeric ids are from this host; any system uids work, as long as
+=TLS_UID= / =TLS_GID= match =id gemideetls=.
  
 The service files are in the repository under =rootfs/=, with the same
-paths as on the server. =rootfs/etc/conf.d/gemidee= is the reference
-copy; =TLS_UID= / =TLS_GID= are host-specific.
+paths as on the server:
 
-Complete installation and deployment guide for gemidee can be found
-here:
-
-- https://prabu.freeddns.org/20261215003648-gemidee.html
-- gemini://prabu.freeddns.org/20261215003648-gemidee.gmi
+- =etc/conf.d/gemidee= (reference copy; =TLS_UID= / =TLS_GID= are
+  host-specific)
+- =etc/init.d/gemidee=
+- =etc/s6/services/gemidee/{run,notification-fd}=
+- =etc/s6/services/gemidee/log/{run,notification-fd}=
