@@ -22,8 +22,11 @@ runtime (gemidee itself is not packaged). OpenRC is only used here to
 start =s6-svscan= and link the service; any s6 setup works.
 
 The complete installation and deployment guide is here:
+
 - https://prabu.freeddns.org/20261215003648-gemidee.html
 - gemini://prabu.freeddns.org/20261215003648-gemidee.gmi
+
+License: ISC, see =LICENSE=.
 
 *** Build
 

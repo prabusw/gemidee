@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: ISC */
 /* gemidee.c - minimal static Gemini handler for s6-tlsserver.
  *
  * stdin/stdout are the already-decrypted connection. Read one request,
