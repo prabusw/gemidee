@@ -5,69 +5,22 @@
 #+filetags: :draft:
 
 =gemidee= is a minimal static server for [[https://geminiprotocol.net/][Gemini protocol]] in the style
-of [[https://skarnet.org/software/tipidee/][tipidee]]. =s6-tlsserver= does all networking and TLS; =gemidee= only
-serves files.
+of [[https://skarnet.org/software/tipidee/][tipidee]].
+
+** Motivation
+
+Similar to Tipidee for HTTP, Gemidee serves one file per request over
+Gemini and delegates all networking and TLS to =s6-tlsserver= from
+s6-networking. I prefer [[https://skarnet.org][skaware software]] as it has been created from
+the ground up with minimal external dependencies.
  
 ** Overview
  
 =gemidee= is a small C handler (about 380 lines, libc only) that runs
 once per connection. It reads one request line from stdin, writes one
-response to stdout, logs one line to stderr, and exits. Logging is
-done by =s6-log=; supervision by =s6=, started at boot by =OpenRC=. It
-is written as a replacement for [[https://github.com/mbrubeck/agate][agate]] with the same certificate and
-document root.
+response to stdout, logs one line to stderr, and exits.
 
-Requirements: a C11 compiler to build, and =s6= and =s6-networking= at
-runtime (gemidee itself is not packaged). OpenRC is only used here to
-start =s6-svscan= and link the service; any s6 setup works.
-
-The complete installation and deployment guide is here:
-
-- https://prabu.freeddns.org/20261215003648-gemidee.html
-- gemini://prabu.freeddns.org/20261215003648-gemidee.gmi
-
-License: ISC, see =LICENSE=.
-
-*** Build
-
-#+begin_src sh
-cc -std=c11 -Wall -Wextra -O2 -fstack-protector-strong -D_FORTIFY_SOURCE=2 \
-   gemidee.c -o gemidee
-#+end_src
- 
-*** Behaviour
- 
-A request is one absolute =gemini://= URL plus CRLF, at most 1024 bytes,
-read within 15 s. Writes give up after 15 s without progress.
- 
-| Situation                                                                    | Status |
-|------------------------------------------------------------------------------+--------|
-| File found; directory with =index.gmi=                                       |     20 |
-| Directory without trailing slash (query preserved)                           |     30 |
-| Server problem (fd exhaustion, I/O error)                                    |     40 |
-| =GEMINI_ROOT= / =GEMINI_AUTHORITY= missing, or root unopenable               |     41 |
-| Missing, symlink, unreadable, no =index.gmi=, =/file/=                       |     51 |
-| Wrong authority, or non-=gemini://= scheme                                   |     53 |
-| Malformed, userinfo, fragment, traversal, dotfile, encoded slash, too long, non-ASCII bytes | 59 |
- 
-- The scheme and host are compared case-insensitively; =:1965= equals no port.
-- Request bytes must be printable ASCII. Non-ASCII characters in a path
-  must be percent-encoded (Amfora and Lagrange both do this); a raw
-  non-ASCII byte returns 59. So the log and redirects only ever contain
-  printable ASCII.
-- An encoded slash (=%2F=) is refused. Query strings on static files are ignored.
-- Not implemented on purpose: input prompts (1x), CGI, proxying,
-  directory listings, client certificates.
- 
-*** Request log format
- 
-One line on stderr per answered request: =<remote-ip> <url> <status>=.
-Malformed requests log =-= as the URL. If the body could not be sent in
-full, the line ends with =truncated= (the status stays 20, as the status
-line had already gone out). Connections that time out or send nothing
-are dropped silently.
- 
-** Architecture
+How components interact is shown below:
  
 #+begin_example
 s6-svscan (/run/service)
@@ -84,32 +37,117 @@ s6-svscan (/run/service)
 #+end_example
  
 The service's stderr is the pipe to =s6-log=, so =gemidee='s lines and
-the s6 diagnostics end up in one log. Timestamps are TAI64N; read them
-with =s6-tai64nlocal=.
+the s6 diagnostics end up in one log (=run= sets this up with
+=fdmove -c 2 1=; the installation guide below explains the rest).
  
 The privilege split is deliberate: the process that touches the private
 key runs as =gemideetls=; the process that parses untrusted requests
 (=gemidee=) runs as =gemideed= and cannot read the key; the logger runs
 as =gemideelog=.
- 
-** Users and permissions
- 
-System users with no login shell. =TLS_UID= / =TLS_GID= in =conf.d= 
- 
-| Account    | uid | gid            | Purpose                       |
-|------------+-----+----------------+-------------------------------|
-| gemideed   | 107 | 108 gemideed   | runs =gemidee= (request handler) |
-| gemideelog | 112 | 108 gemideed   | runs =s6-log=, owns the log dir  |
-| gemideetls | 113 | 112 gemideetls | runs =s6-tlsd-io=, reads the key |
 
-The numeric ids are from this host; any system uids work, as long as
-=TLS_UID= / =TLS_GID= match =id gemideetls=.
- 
-The service files are in the repository under =rootfs/=, with the same
-paths as on the server:
+How this maps to the Gemini specification is documented at the end,
+under Protocol compliance.
+
+** Build
+
+Requirements: a C11 compiler to build, and =s6= and =s6-networking= at
+runtime (gemidee itself is not packaged). OpenRC is only used here to
+start =s6-svscan= and link the service. This should work on any s6
+setup. I have tested only with OpenRC on Alpine Linux.
+
+#+begin_src sh
+cc -std=c11 -Wall -Wextra -O2 -fstack-protector-strong -D_FORTIFY_SOURCE=2 \
+   gemidee.c -o gemidee
+#+end_src
+
+The service files are in the repository under =rootfs/=
 
 - =etc/conf.d/gemidee= (reference copy; =TLS_UID= / =TLS_GID= are
   host-specific)
 - =etc/init.d/gemidee=
 - =etc/s6/services/gemidee/{run,notification-fd}=
 - =etc/s6/services/gemidee/log/{run,notification-fd}=
+
+The complete installation and deployment guide is here:
+
+- https://prabu.freeddns.org/20261215003648-gemidee.html
+- gemini://prabu.freeddns.org/20261215003648-gemidee.gmi
+
+License: ISC, see =LICENSE=.
+
+** Protocol compliance
+
+This section is checked against the [[https://geminiprotocol.net/docs/protocol-specification.gmi][Gemini protocol specification]]
+0.24.1. For a static server everything =gemidee= controls is
+compliant; the TLS requirements are met by =s6-tlsserver= compiled
+with the BearSSL backend.
+
+*** Status codes used
+
+The codes and their meanings are the spec's; the table shows which
+situation produces which.
+
+| Situation                                                                                    | Status |
+|----------------------------------------------------------------------------------------------+--------|
+| File found; directory with =index.gmi=                                                       |     20 |
+| Directory without trailing slash (query preserved)                                           |     30 |
+| Server problem (fd exhaustion, I/O error)                                                    |     40 |
+| =GEMINI_ROOT= / =GEMINI_AUTHORITY= missing, or root unopenable                               |     41 |
+| Missing, symlink, unreadable, no =index.gmi=, =/file/=                                       |     51 |
+| Wrong authority, or non-=gemini://= scheme                                                   |     53 |
+| Malformed, userinfo, fragment, traversal, dotfile, encoded slash, too long, non-ASCII bytes  |     59 |
+
+*** Requirements
+
+| Requirement                                                 | Behaviour                                           | Evidence                                                             |
+|-------------------------------------------------------------+-----------------------------------------------------+----------------------------------------------------------------------|
+| Reject a request URI over 1024 bytes                        | 59 above 1024, accepted at exactly 1024             | tested                                                               |
+| Reject userinfo; reject a fragment                          | 59                                                  | tested                                                               |
+| Empty path and =/= equivalent, no redirect                  | served directly, also with a query                  | tested                                                               |
+| Port defaults to 1965                                       | =:1965= equals no port                              | tested                                                               |
+| Response header UTF-8 text, no BOM                          | ASCII only; redirects echo the (ASCII-only) request | by construction                                                      |
+| Only defined status codes                                   | 20 30 40 41 51 53 59                                | by construction                                                      |
+| No body on 3x, 4x, 5x                                       | header only                                         | by construction                                                      |
+| Redirect does not carry the query unless the server adds it | 30 adds it                                          | tested                                                               |
+| TLS =close_notify= at the end of every response             | sent by =s6-tlsserver -S=                           | observed with =openssl -msg=                                         |
+| TLS 1.2 or higher                                           | TLS 1.2 only; 1.3 is refused                        | observed (1.3 handshake fails, alert 40); BearSSL has no 1.3 support |
+| SNI                                                         | supported by =s6-tlsd=; one certificate in use      | s6 docs; clients always send it                                      |
+| Scheme and host case-insensitive (RFC 3986)                 | =GEMINI://Host/= works; another host gets 53        | tested                                                               |
+
+TOFU is a client-side check; the server's part is to present a
+persistent certificate.
+
+*** Policy beyond the spec
+
+- Timeouts: the request line must arrive within 15 s, and a write
+  gives up after 15 s without progress (the TLS handshake limit is
+  =-K= in =run=). The 1024-byte request limit is the spec's.
+- Request bytes must be printable ASCII. Non-ASCII characters in a
+  path must be percent-encoded (Amfora and Lagrange both do this,
+  verified with a Japanese filename); a raw non-ASCII byte returns 59.
+  As a result the log and redirects only ever contain printable ASCII.
+- An encoded slash (=%2F=) is refused, so one URL cannot name a file
+  in two ways.
+- Traversal and dotfiles (any path component starting with a dot) are
+  refused (59); symlinks are never followed (51).
+- Query strings on static files are ignored; a directory without a
+  trailing slash redirects (30) and keeps its query.
+- A redirect whose Location would exceed 1024 bytes returns 59. The
+  spec no longer limits the response header's length (older drafts
+  did, and clients still tend to assume it).
+
+*** Not implemented
+
+Optional in the spec: input prompts (1x), 31, 42-44, 50, 52, client
+certificates (6x), and proxying (foreign hosts and schemes get 53).
+Outside the spec: CGI and directory listings (a directory without
+=index.gmi= answers 51).
+
+*** Gemtext
+
+The gemtext spec governs the document format and client rendering, not
+the server. =gemidee= only labels =.gmi= files =text/gemini; charset=utf-8=
+and sends the bytes unchanged. It does not send =lang=, and does not
+validate content. These are properties of the files: consistent LF or
+CRLF line endings (never a bare CR), no BOM, and valid UTF-8.
+=index.gmi= for directories is a convention, not part of either spec.
